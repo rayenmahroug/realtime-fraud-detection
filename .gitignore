@@ -1,0 +1,14 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+data/*
+!data/.gitkeep
+mlruns/
+*.egg-info/
+.idea/
+.vscode/
+.ruff_cache/
+*.bak
+jars/

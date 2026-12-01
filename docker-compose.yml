@@ -1,0 +1,272 @@
+name: fraud-platform
+
+# Lancement par profils pour economiser la RAM :
+#   make up-core       -> Kafka + MinIO + Postgres + generateur
+#   make up-streaming  -> + Spark streaming
+#   make up-ml         -> + MLflow + Airflow
+#   make up-serving    -> + Redis + API + Agent + Chatbot
+#   make up-monitoring -> + Prometheus + Grafana
+#   make up            -> tout
+
+x-spark-env: &spark-env
+  AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+  AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+  S3_ENDPOINT: http://minio:9000
+  KAFKA_BOOTSTRAP: kafka:9092
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+  MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+
+services:
+  # ------------------------------------------------------------ CORE
+  kafka:
+    image: ${KAFKA_IMAGE:-bitnamilegacy/kafka:3.7}
+    profiles: [core, streaming, ml, serving, all]
+    environment:
+      KAFKA_CFG_NODE_ID: 0
+      KAFKA_CFG_PROCESS_ROLES: controller,broker
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 0@kafka:9093
+      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,EXTERNAL://:9094
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:9094
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "true"
+    ports: ["9094:9094"]
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  minio:
+    image: ${MINIO_IMAGE:-pgsty/minio:latest}
+    profiles: [core, streaming, ml, serving, all]
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports: ["9000:9000", "9001:9001"]
+    volumes: [minio_data:/data]
+
+  minio-init:
+    image: python:3.11-slim
+    profiles: [core, streaming, ml, serving, all]
+    depends_on: [minio]
+    restart: "no"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        pip install -q --disable-pip-version-check --default-timeout=300 --retries 10 boto3 &&
+        python - <<'PY'
+        import os, time
+        import boto3
+        from botocore.config import Config
+
+        s3 = boto3.client(
+            "s3", endpoint_url="http://minio:9000", region_name="us-east-1",
+            aws_access_key_id=os.environ["MINIO_ROOT_USER"],
+            aws_secret_access_key=os.environ["MINIO_ROOT_PASSWORD"],
+            config=Config(retries={"max_attempts": 3}),
+        )
+        for attempt in range(40):
+            try:
+                have = {b["Name"] for b in s3.list_buckets()["Buckets"]}
+                for bucket in ("lakehouse", "mlflow"):
+                    if bucket not in have:
+                        s3.create_bucket(Bucket=bucket)
+                print("buckets prets :", sorted({"lakehouse", "mlflow"}))
+                break
+            except Exception as exc:
+                print("attente de MinIO :", exc.__class__.__name__)
+                time.sleep(3)
+        else:
+            raise SystemExit("MinIO injoignable")
+        PY
+
+  postgres:
+    image: postgres:16
+    profiles: [core, streaming, ml, serving, all]
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports: ["5432:5432"]
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 10s
+      retries: 5
+
+  generator:
+    build: ./ingestion
+    profiles: [core, streaming, ml, serving, all]
+    depends_on:
+      kafka: {condition: service_healthy}
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      EVENTS_PER_SEC: ${EVENTS_PER_SEC:-200}
+      FRAUD_RATE: ${FRAUD_RATE:-0.02}
+
+  # ------------------------------------------------------------ STREAMING
+  spark-streaming:
+    build: ./streaming
+    profiles: [streaming, ml, serving, all]
+    depends_on:
+      kafka: {condition: service_healthy}
+      minio-init: {condition: service_completed_successfully}
+    environment:
+      <<: *spark-env
+      MODEL_URI: ${MODEL_URI:-}
+    volumes:
+      - ./streaming:/app
+      - ./common:/app/common
+      - ./data:/data
+    ports: ["8002:8000"]
+    command: >
+      spark-submit
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1,io.delta:delta-spark_2.12:3.2.0,org.apache.hadoop:hadoop-aws:3.3.4
+      /app/stream_job.py
+
+  spark-batch:
+    image: fraud-batch:latest
+    build:
+      context: .
+      dockerfile: batch/Dockerfile
+    profiles: [ml, all]
+    depends_on: [minio-init]
+    environment: *spark-env
+    command: ["sleep", "infinity"]
+
+  # ------------------------------------------------------------ ML / ORCHESTRATION
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v2.14.1
+    profiles: [ml, serving, all]
+    depends_on: [minio-init, postgres]
+    environment:
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+    command: >
+      /bin/sh -c "pip install -q psycopg2-binary boto3 &&
+      mlflow server --host 0.0.0.0 --port 5000
+      --backend-store-uri postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/mlflow
+      --default-artifact-root s3://mlflow/"
+    ports: ["5000:5000"]
+
+  airflow:
+    image: apache/airflow:2.9.2-python3.11
+    user: "0:0"   # DEV uniquement : necessaire pour acceder a docker.sock
+    profiles: [ml, all]
+    depends_on: [postgres, mlflow]
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      _PIP_ADDITIONAL_REQUIREMENTS: apache-airflow-providers-docker==3.12.0
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      S3_ENDPOINT: http://minio:9000
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports: ["8080:8080"]
+    command: >
+      bash -c "airflow db migrate &&
+      airflow users create --username admin --password ${AIRFLOW_ADMIN_PASSWORD} --firstname a --lastname b --role Admin --email a@b.c || true;
+      airflow scheduler & exec airflow webserver"
+
+  trino:
+    image: trinodb/trino:450
+    profiles: [query, all]
+    depends_on: [minio]
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro
+    ports: ["8081:8080"]
+
+  # ------------------------------------------------------------ SERVING
+  redis:
+    image: redis:7-alpine
+    profiles: [serving, all]
+    ports: ["6379:6379"]
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.13.4
+    profiles: [serving, all]
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports: ["9200:9200"]
+
+  alert-sink:
+    build: {context: ., dockerfile: api/Dockerfile}
+    profiles: [serving, all]
+    depends_on:
+      kafka: {condition: service_healthy}
+      redis: {condition: service_started}
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      REDIS_URL: redis://redis:6379/0
+      ES_URL: http://elasticsearch:9200
+    command: ["python", "-m", "api.alert_sink"]
+
+  api:
+    build: {context: ., dockerfile: api/Dockerfile}
+    profiles: [serving, all]
+    depends_on: [redis]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+      MODEL_URI: ${MODEL_URI:-}
+    ports: ["8000:8000"]
+
+  agent:
+    build: {context: ., dockerfile: agent/Dockerfile}
+    profiles: [serving, all]
+    depends_on: [api]
+    environment:
+      API_URL: http://api:8000
+      LLM_PROVIDER: ${LLM_PROVIDER:-none}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-claude-sonnet-5-5}
+    ports: ["8001:8001"]
+
+  chatbot:
+    build: ./chatbot
+    profiles: [serving, all]
+    depends_on: [agent]
+    environment:
+      AGENT_URL: http://agent:8001
+    ports: ["8501:8501"]
+
+  # ------------------------------------------------------------ MONITORING
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    profiles: [monitoring, all]
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    profiles: [monitoring, all]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+    volumes:
+      - ./monitoring/grafana/datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - ./monitoring/grafana/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3001:3000"]
+
+volumes:
+  minio_data:
+  pg_data:

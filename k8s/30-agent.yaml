@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: agent, namespace: fraud}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: agent}}
+  template:
+    metadata: {labels: {app: agent}}
+    spec:
+      containers:
+        - name: agent
+          image: fraud-agent:latest      # docker build -t fraud-agent:latest -f agent/Dockerfile .
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 8001}]
+          env:
+            - {name: API_URL, value: "http://api:8000"}
+            - {name: LLM_PROVIDER, value: "none"}     # "anthropic" + secret pour activer le LLM
+            - name: ANTHROPIC_API_KEY
+              valueFrom: {secretKeyRef: {name: fraud-secrets, key: anthropic-key, optional: true}}
+          readinessProbe: {httpGet: {path: /health, port: 8001}, initialDelaySeconds: 5}
+          resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 384Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: agent, namespace: fraud}
+spec:
+  selector: {app: agent}
+  ports: [{port: 8001}]

@@ -1,0 +1,8 @@
+name: fraud_gold
+version: "1.0.0"
+config-version: 2
+profile: fraud_gold
+model-paths: ["models"]
+models:
+  fraud_gold:
+    +materialized: view

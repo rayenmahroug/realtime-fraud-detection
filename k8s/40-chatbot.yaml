@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: chatbot, namespace: fraud}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: chatbot}}
+  template:
+    metadata: {labels: {app: chatbot}}
+    spec:
+      containers:
+        - name: chatbot
+          image: fraud-chatbot:latest    # docker build -t fraud-chatbot:latest chatbot/
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 8501}]
+          env: [{name: AGENT_URL, value: "http://agent:8001"}]
+          resources: {requests: {cpu: 50m, memory: 128Mi}, limits: {memory: 384Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: chatbot, namespace: fraud}
+spec:
+  type: NodePort
+  selector: {app: chatbot}
+  ports: [{port: 8501, nodePort: 30501}]

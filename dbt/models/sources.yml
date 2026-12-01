@@ -1,0 +1,11 @@
+version: 2
+sources:
+  - name: lakehouse
+    database: delta
+    schema: gold
+    description: >
+      Tables Delta enregistrees dans Trino (voir README, section "Trino + dbt").
+    tables:
+      - name: fraud_daily
+      - name: fraud_by_merchant_category
+      - name: fraud_by_country

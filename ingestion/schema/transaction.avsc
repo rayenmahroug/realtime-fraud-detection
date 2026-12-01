@@ -1,0 +1,21 @@
+{
+  "type": "record",
+  "name": "Transaction",
+  "namespace": "com.fraudplatform",
+  "doc": "Transaction bancaire simulee. is_fraud et fraud_type sont des labels de simulation (verite terrain), jamais utilises comme feature.",
+  "fields": [
+    {"name": "transaction_id", "type": "string"},
+    {"name": "customer_id", "type": "string"},
+    {"name": "merchant_id", "type": "string"},
+    {"name": "merchant_category", "type": "string"},
+    {"name": "amount", "type": "double"},
+    {"name": "currency", "type": "string", "default": "EUR"},
+    {"name": "country", "type": "string"},
+    {"name": "lat", "type": "double"},
+    {"name": "lon", "type": "double"},
+    {"name": "channel", "type": "string"},
+    {"name": "event_time", "type": "string", "doc": "ISO-8601 UTC"},
+    {"name": "is_fraud", "type": "int", "default": 0},
+    {"name": "fraud_type", "type": ["null", "string"], "default": null}
+  ]
+}

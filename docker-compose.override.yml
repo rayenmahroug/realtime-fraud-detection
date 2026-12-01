@@ -1,0 +1,7 @@
+# Charge automatiquement par `docker compose`.
+# Airflow pilote Docker via /var/run/docker.sock : SELinux (AlmaLinux/RHEL) bloque cet acces
+# pour un conteneur confine. DEV uniquement ; en production -> KubernetesPodOperator.
+services:
+  airflow:
+    security_opt:
+      - label=disable

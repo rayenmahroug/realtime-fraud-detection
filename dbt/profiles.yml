@@ -1,0 +1,12 @@
+fraud_gold:
+  target: dev
+  outputs:
+    dev:
+      type: trino
+      method: none
+      user: dbt
+      host: localhost
+      port: 8081
+      database: delta
+      schema: gold
+      threads: 2

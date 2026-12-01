@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.11", cache: pip}
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: "17"}
+      - name: Dependances
+        run: pip install -r requirements-dev.txt pyspark==3.5.1 ruff
+      - name: Lint
+        run: ruff check .
+      - name: Tests (inclut l'equivalence Spark / pandas)
+        run: pytest -q
+
+  compose-and-images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Valider docker-compose
+        run: |
+          cp .env.example .env
+          docker compose --profile all config -q
+      - name: Build des images applicatives
+        run: |
+          docker build -t fraud-api -f api/Dockerfile .
+          docker build -t fraud-agent -f agent/Dockerfile .
+          docker build -t fraud-chatbot chatbot/
+          docker build -t fraud-generator ingestion/
